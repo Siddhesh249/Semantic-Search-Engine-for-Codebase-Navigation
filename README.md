@@ -97,7 +97,6 @@ The search is based on shared words, not neural embeddings. Queries work best wh
 - Nested functions are part of their parent function's result.
 - The full index is built in memory on each run, so it is meant for small to medium codebases.
 - The source preview shows the first 6 lines of the best match.
-- Hidden folders, `.venv`, `venv`, `__pycache__`, `.git`, and `node_modules` are skipped.
 - Files that cannot be read or parsed are reported and skipped.
 
 ## Project layout
