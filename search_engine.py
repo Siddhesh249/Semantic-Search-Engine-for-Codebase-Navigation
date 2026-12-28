@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 MAX_COMPONENTS = 50
+PREVIEW_LINES = 6
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
 DEFAULT_FOLDER = Path(__file__).resolve().parent / "sample_codebase"
 
@@ -75,6 +77,7 @@ class Snippet:
     file: str
     lineno: int
     text: str
+    preview: str = ""
 
 
 @dataclass
@@ -102,19 +105,23 @@ def tokenize(text: str) -> list[str]:
 
 
 class _FunctionCollector(ast.NodeVisitor):
-    def __init__(self, filename: str):
+    def __init__(self, filename: str, source_lines: list[str]):
         self.filename = filename
+        self.source_lines = source_lines
         self.snippets: list[Snippet] = []
         self.function_depth = 0
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         if self.function_depth == 0:
+            start = node.lineno - 1
+            end = min(node.end_lineno, start + PREVIEW_LINES)
             self.snippets.append(
                 Snippet(
                     name=node.name,
                     file=self.filename,
                     lineno=node.lineno,
                     text=ast.unparse(node),
+                    preview="\n".join(self.source_lines[start:end]),
                 )
             )
         self.function_depth += 1
@@ -140,12 +147,13 @@ def extract_snippets(folder: str) -> tuple[list[Snippet], list[str]]:
             relative = Path(os.path.relpath(filepath, folder)).as_posix()
             try:
                 with open(filepath, encoding="utf-8") as source:
-                    tree = ast.parse(source.read())
+                    source_text = source.read()
+                tree = ast.parse(source_text)
             except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
                 skipped.append(f"{relative} ({type(error).__name__})")
                 continue
 
-            collector = _FunctionCollector(relative)
+            collector = _FunctionCollector(relative, source_text.splitlines())
             collector.visit(tree)
             snippets.extend(collector.snippets)
 
@@ -154,25 +162,24 @@ def extract_snippets(folder: str) -> tuple[list[Snippet], list[str]]:
 
 
 def build_index(snippets: list[Snippet]) -> SearchIndex:
-    """Turn functions into TF-IDF vectors and keep the top PCA directions."""
+    """Turn functions into TF-IDF vectors and compress them with truncated SVD."""
     vectorizer = TfidfVectorizer(
         tokenizer=tokenize,
         lowercase=False,
         token_pattern=None,
     )
-    matrix = vectorizer.fit_transform([snippet.text for snippet in snippets]).toarray()
+    matrix = vectorizer.fit_transform([snippet.text for snippet in snippets])
+    dimensions_after = min(MAX_COMPONENTS, matrix.shape[0], matrix.shape[1])
 
-    eigenvalues, eigenvectors = np.linalg.eigh(matrix.T @ matrix)
-    order = np.argsort(eigenvalues)[::-1]
-    dimensions_after = min(MAX_COMPONENTS, matrix.shape[1])
-    components = eigenvectors[:, order][:, :dimensions_after]
-
-    vectors = matrix @ components
+    svd = TruncatedSVD(n_components=dimensions_after, random_state=0)
+    # A one-function index makes sklearn divide by zero while reporting variance.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        vectors = svd.fit_transform(matrix)
     norms = np.linalg.norm(vectors, axis=1)
     return SearchIndex(
         snippets=snippets,
         vectorizer=vectorizer,
-        components=components,
+        components=svd.components_.T,
         vectors=vectors,
         norms=norms,
         dimensions_before=matrix.shape[1],
@@ -199,19 +206,19 @@ def search(index: SearchIndex, query: str) -> tuple[str, list[tuple[float, Snipp
 
     reduced_query = query_vector @ index.components
     query_norm = np.linalg.norm(reduced_query)
-    if query_norm < 1e-12:
-        return cleaned, []
-
-    denominator = index.norms * query_norm
     scores = np.zeros(len(index.snippets))
-    valid = denominator > 0
-    scores[valid] = (index.vectors[valid] @ reduced_query) / denominator[valid]
+    if query_norm >= 1e-12:
+        denominator = index.norms * query_norm
+        valid = denominator > 0
+        scores[valid] = (index.vectors[valid] @ reduced_query) / denominator[valid]
 
-    matches = [
-        (float(score), snippet)
-        for score, snippet in zip(scores, index.snippets)
-        if score > 1e-12
-    ]
+    query_tokens = tokenize(cleaned)
+    matches = []
+    for score, snippet in zip(scores, index.snippets):
+        if query_tokens and query_tokens == tokenize(snippet.name):
+            score = 1.0
+        if score > 1e-12:
+            matches.append((float(score), snippet))
     matches.sort(key=lambda match: match[0], reverse=True)
     return cleaned, matches
 
@@ -253,6 +260,11 @@ def print_results(query_text: str, cleaned: str, results: list[tuple[float, Snip
     )
     print(f"  >>> Relevance score       : {best_score:.4f}")
     print("=" * 70)
+
+    if best_snippet.preview:
+        print(f"\n  Preview of {best_snippet.name}():")
+        for line in best_snippet.preview.splitlines():
+            print(f"    {line}")
 
     print(f"\n  Matching functions in '{best_file}':")
     for score, snippet in results:
@@ -301,7 +313,7 @@ def main(argv=None) -> int:
 
     index = build_index(snippets)
     print(
-        f"\nSearch uses TF-IDF, PCA compression "
+        f"\nSearch uses TF-IDF, SVD compression "
         f"({index.dimensions_before} -> {index.dimensions_after} dimensions), "
         "and cosine similarity."
     )

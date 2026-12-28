@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -78,6 +79,14 @@ class ExtractSnippetsTests(unittest.TestCase):
         self.assertEqual(by_name["read_text"].file.replace(os.sep, "/"), "b/utils.py")
         self.assertEqual(by_name["sort_values"].lineno, 1)
         self.assertEqual(by_name["sort_values"].text.count("Sort values in place."), 1)
+        self.assertEqual(
+            by_name["sort_values"].preview,
+            "def sort_values(values):\n"
+            '    """Sort values in place."""\n'
+            "    def inner_helper():\n"
+            "        return 1\n"
+            "    return sorted(values)",
+        )
         self.assertEqual(len(skipped), 1)
         self.assertIn("broken.py", skipped[0])
 
@@ -134,6 +143,49 @@ class SearchTests(unittest.TestCase):
 
         self.assertGreater(index.dimensions_before, 500)
 
+    def test_reduces_to_at_most_the_number_of_functions(self):
+        index = build_index(self.snippets)
+
+        self.assertEqual(index.dimensions_after, 2)
+        self.assertEqual(index.vectors.shape, (2, 2))
+
+    def test_single_function_indexes_without_warnings(self):
+        snippet = Snippet(
+            name="only",
+            file="only.py",
+            lineno=1,
+            text="def only():\n    return 1",
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            index = build_index([snippet])
+
+        self.assertEqual(index.vectors.shape, (1, 1))
+        self.assertEqual(caught, [])
+
+    def test_exact_function_name_ranks_first(self):
+        snippets = [
+            Snippet(
+                name="parse",
+                file="a.py",
+                lineno=1,
+                text="def parse(value):\n    return value",
+            ),
+            Snippet(
+                name="parse_data",
+                file="b.py",
+                lineno=1,
+                text="def parse_data(parse):\n    return parse + parse + parse",
+            ),
+        ]
+        index = build_index(snippets)
+
+        _, results = search(index, "parse")
+
+        self.assertEqual(results[0][1].name, "parse")
+        self.assertEqual(results[0][0], 1.0)
+
 
 class CliTests(unittest.TestCase):
     def test_missing_folder_prints_error(self):
@@ -153,6 +205,25 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertIn("No functions found", output.getvalue())
+
+    def test_shows_preview_of_best_match(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "marker.py").write_text(
+                "def show_marker():\n"
+                '    marker = "unique-marker"\n'
+                "    return marker\n",
+                encoding="utf-8",
+            )
+
+            output = io.StringIO()
+            with patch("builtins.input", side_effect=["unique marker", "quit"]):
+                with redirect_stdout(output):
+                    code = main([folder])
+
+        self.assertEqual(code, 0)
+        text = output.getvalue()
+        self.assertIn("Preview of show_marker():", text)
+        self.assertIn('marker = "unique-marker"', text)
 
     def test_keeps_files_with_the_same_basename_separate(self):
         with tempfile.TemporaryDirectory() as folder:
